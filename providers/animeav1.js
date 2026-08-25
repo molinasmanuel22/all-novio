@@ -5,9 +5,378 @@ var buildStreamLabel = streamLabels ? streamLabels.buildStreamLabel : function(s
  return {name: pn+" - "+q+(r?" ✅":""), title: l+" - "+sr, quality: q, _resWeight:0, _sizeWeight:0};
 };
 
-const cheerio = require("cheerio-without-node-native");
-const { chooseBestCandidate, buildSearchQueries } = require("./title_matcher.js");
-const { enrichAnimeAliases } = require("./anime_metadata.js");
+const cheerio = require("cheerio-without-node-native");// === Inlined from ./title_matcher.js ===
+/**
+ * Shared title matcher for Nuvio providers.
+ * Discovery/matching only: this file does not resolve or transform stream URLs.
+ */
+function normalizeTitle(value) {
+    if (!value) return "";
+    return String(value)
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/&/g, " and ")
+        .replace(/[’'`´]/g, "")
+        .replace(/[^a-z0-9]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function stripArticle(value) {
+    return normalizeTitle(value).replace(/^(the|a|an|el|la|los|las|un|una|unos|unas)\s+/i, "");
+}
+
+function stripSeasonWords(value) {
+    return normalizeTitle(value)
+        .replace(/\b(?:season|temporada)\s*\d+\b/g, "")
+        .replace(/\b\d+(?:st|nd|rd|th)\s+season\b/g, "")
+        .replace(/\b(?:part|parte|cour)\s*\d+\b/g, "")
+        .replace(/\bs\d+\b/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function tokens(value) {
+    return normalizeTitle(value).split(" ").filter(Boolean);
+}
+
+function tokenSimilarity(a, b) {
+    const aa = new Set(tokens(a));
+    const bb = new Set(tokens(b));
+    if (!aa.size || !bb.size) return 0;
+    let common = 0;
+    for (const token of aa) if (bb.has(token)) common++;
+    return common / Math.max(aa.size, bb.size);
+}
+
+function meaningfulExtraTokens(candidate, alias) {
+    const c = tokens(candidate);
+    const a = new Set(tokens(alias));
+    const ignored = new Set(["season", "temporada", "part", "parte", "cour", "the", "a", "an", "el", "la"]);
+    return c.filter(t => !a.has(t) && !ignored.has(t) && !/^\d+$/.test(t));
+}
+
+function candidateTypeBonus(mediaType, candidateType) {
+    if (!mediaType || !candidateType) return 0;
+    const type = normalizeTitle(candidateType);
+    const movieish = type.includes("pelicula") || type.includes("movie") || type.includes("film");
+    const special = type.includes("especial") || type.includes("special") || type.includes("ova") || type.includes("ona");
+    if (mediaType === "movie") {
+        if (movieish) return 12;
+        if (special) return 3;
+        return -15;
+    }
+    if (mediaType === "tv") {
+        if (movieish) return -18;
+        if (special) return -5;
+        return 7;
+    }
+    return 0;
+}
+
+function scoreCandidate(candidateTitle, aliases, options = {}) {
+    const candidate = normalizeTitle(candidateTitle);
+    if (!candidate) return 0;
+    const season = Number(options.season || 0);
+    let best = 0;
+
+    for (const rawAlias of (aliases || []).filter(Boolean)) {
+        const alias = normalizeTitle(rawAlias);
+        if (!alias) continue;
+        const cNoArticle = stripArticle(candidate);
+        const aNoArticle = stripArticle(alias);
+        const cBase = stripSeasonWords(candidate);
+        const aBase = stripSeasonWords(alias);
+        const extra = meaningfulExtraTokens(candidate, alias);
+
+        let score = 0;
+        if (candidate === alias) score = 100;
+        else if (cNoArticle === aNoArticle) score = 98;
+        else if (cBase === aBase) score = 90;
+        else if (candidate.startsWith(alias + " ") || candidate.includes(alias)) score = 84;
+        else if (alias.includes(candidate)) score = 76;
+        else {
+            const sim = tokenSimilarity(candidate, alias);
+            if (sim >= 0.90) score = 90;
+            else if (sim >= 0.75) score = 78;
+            else if (sim >= 0.60) score = 66;
+            else if (sim >= 0.40 && tokens(alias).length >= 2) score = 52;
+        }
+
+        // Critical anime/season behavior: for later seasons, avoid always selecting
+        // the exact season-1/base entry when a sequel/subtitle candidate exists.
+        if (season > 1) {
+            if (candidate === alias || cNoArticle === aNoArticle) score -= 24;
+            if ((candidate.startsWith(alias + " ") || candidate.includes(alias)) && extra.length) score += 12;
+
+            const explicitSeason = new RegExp(`(?:season|temporada|s)\\s*0?${season}\\b|\\b${season}(?:st|nd|rd|th)\\s+season\\b`, "i");
+            if (explicitSeason.test(String(candidateTitle))) score += 18;
+
+            // Common sequel markers that often replace "Season N" in anime catalogs.
+            if (/\b(final|shippuden|kanketsu|hen|kai|kyuu|zenpen|kouhen|part|cour|arc|saga)\b/i.test(candidate)) score += 5;
+        }
+
+        best = Math.max(best, score);
+    }
+
+    if (options.expectedYear && options.candidateYear && Number(options.expectedYear) === Number(options.candidateYear)) best += 8;
+    best += candidateTypeBonus(options.mediaType, options.candidateType);
+    return Math.max(0, Math.min(125, best));
+}
+
+function chooseBestCandidate(results, aliases, options = {}) {
+    let result = null;
+    let score = -1;
+    for (const item of results || []) {
+        const itemTitle = item.title || item.name || item.label || "";
+        const itemScore = scoreCandidate(itemTitle, aliases, {
+            ...options,
+            candidateType: item.type || item.mediaType,
+            candidateYear: item.year
+        });
+        if (options.provider) {
+            console.log(`[${options.provider}] Candidate: "${itemTitle}" -> Score: ${itemScore}`);
+        }
+        if (itemScore > score) {
+            score = itemScore;
+            result = item;
+        }
+    }
+    return { result: score >= (options.minScore || 45) ? result : null, score };
+}
+
+function buildSearchQueries(aliases, season) {
+    const out = [];
+    const add = q => {
+        if (!q) return;
+        const clean = String(q).replace(/[,;!?]/g, " ").replace(/\s+/g, " ").trim();
+        if (clean && !out.includes(clean)) out.push(clean);
+        const stripped = clean.replace(/^(the|los|las|el|la|un|una|unos|unas)\s+/i, "");
+        if (stripped && stripped !== clean && !out.includes(stripped)) out.push(stripped);
+    };
+    for (const alias of (aliases || []).filter(Boolean)) add(alias);
+    if (Number(season) > 1) {
+        // Keep these after base aliases: some sites search better with the base title,
+        // others index explicit season text.
+        const base = (aliases || []).find(Boolean);
+        if (base) {
+            add(`${base} Season ${season}`);
+            add(`${base} Temporada ${season}`);
+            add(`${base} ${season}${season === 2 ? "nd" : season === 3 ? "rd" : "th"} Season`);
+        }
+    }
+    return out;
+}
+
+;
+
+// === End inlined ===// === Inlined from ./anime_metadata.js ===
+/**
+ * Anime metadata mapping helper.
+ * Discovery only: maps a TMDB/base title + season number to anime title aliases
+ * using AniList metadata and sequel relations. It does NOT resolve streams.
+ */
+
+const ANILIST_URL = "https://graphql.anilist.co";
+
+function normMeta(value) {
+    return String(value || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function tokenScore(a, b) {
+    const aa = new Set(normMeta(a).split(" ").filter(Boolean));
+    const bb = new Set(normMeta(b).split(" ").filter(Boolean));
+    if (!aa.size || !bb.size) return 0;
+    let common = 0;
+    for (const t of aa) if (bb.has(t)) common++;
+    return common / Math.max(aa.size, bb.size);
+}
+
+function mediaAliases(media) {
+    if (!media || !media.title) return [];
+    return [...new Set([
+        media.title.romaji,
+        media.title.english,
+        media.title.native
+    ].filter(Boolean))];
+}
+
+function baseMatchScore(media, aliases, expectedYear) {
+    const titles = mediaAliases(media);
+    let best = 0;
+    for (const a of aliases || []) {
+        for (const t of titles) {
+            const na = normMeta(a), nt = normMeta(t);
+            if (!na || !nt) continue;
+            if (na === nt) best = Math.max(best, 100);
+            else if (nt.includes(na) || na.includes(nt)) best = Math.max(best, 80);
+            else best = Math.max(best, Math.round(tokenScore(a, t) * 75));
+        }
+    }
+    if (expectedYear && media.seasonYear && Number(expectedYear) === Number(media.seasonYear)) best += 10;
+    if (["TV", "TV_SHORT", "ONA"].includes(media.format)) best += 4;
+    if (["MOVIE", "SPECIAL", "OVA", "MUSIC"].includes(media.format)) best -= 8;
+    return best;
+}
+
+async function aniListRequest(query, variables) {
+    const res = await fetch(ANILIST_URL, {
+        method: "POST",
+        headers: {
+            "Content-Type": "application/json",
+            "Accept": "application/json"
+        },
+        body: JSON.stringify({ query, variables })
+    });
+    if (!res.ok) throw new Error(`AniList HTTP ${res.status}`);
+    const json = await res.json();
+    if (json.errors && json.errors.length) throw new Error(json.errors[0].message || "AniList error");
+    return json.data;
+}
+
+const SEARCH_QUERY = `
+query ($search: String) {
+  Page(page: 1, perPage: 10) {
+    media(search: $search, type: ANIME, sort: SEARCH_MATCH) {
+      id
+      format
+      seasonYear
+      startDate { year month day }
+      title { romaji english native }
+    }
+  }
+}`;
+
+const MEDIA_QUERY = `
+query ($id: Int) {
+  Media(id: $id, type: ANIME) {
+    id
+    format
+    seasonYear
+    startDate { year month day }
+    title { romaji english native }
+    relations {
+      edges {
+        relationType(version: 2)
+        node {
+          id
+          type
+          format
+          seasonYear
+          startDate { year month day }
+          title { romaji english native }
+        }
+      }
+    }
+  }
+}`;
+
+async function findAniListBase(aliases, expectedYear) {
+    let best = null;
+    let bestScore = -1;
+    const tried = new Set();
+    for (const alias of (aliases || []).filter(Boolean)) {
+        const key = normMeta(alias);
+        if (!key || tried.has(key)) continue;
+        tried.add(key);
+        try {
+            const data = await aniListRequest(SEARCH_QUERY, { search: alias });
+            const items = data?.Page?.media || [];
+            for (const item of items) {
+                const score = baseMatchScore(item, aliases, expectedYear);
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = item;
+                }
+            }
+            if (bestScore >= 104) break;
+        } catch (e) {
+            console.warn(`[AnimeMeta] AniList search failed for "${alias}": ${e.message}`);
+        }
+    }
+    return bestScore >= 45 ? best : null;
+}
+
+function sequelRank(node, franchiseAliases) {
+    if (!node || node.type !== "ANIME") return -1000;
+    let score = 0;
+    if (["TV", "TV_SHORT", "ONA"].includes(node.format)) score += 30;
+    if (["MOVIE", "SPECIAL", "OVA", "MUSIC"].includes(node.format)) score -= 35;
+    for (const alias of franchiseAliases || []) {
+        for (const title of mediaAliases(node)) {
+            score = Math.max(score, Math.round(tokenScore(alias, title) * 40) + (score > 0 ? score : 0));
+        }
+    }
+    const y = node.startDate?.year || node.seasonYear || 0;
+    if (y) score += Math.min(10, Math.max(0, (Number(y) - 2000) / 10));
+    return score;
+}
+
+function pickBestSequel(media, franchiseAliases) {
+    const edges = media?.relations?.edges || [];
+    const sequels = edges
+        .filter(e => e && e.relationType === "SEQUEL" && e.node?.type === "ANIME")
+        .map(e => e.node);
+    if (!sequels.length) return null;
+    sequels.sort((a, b) => sequelRank(b, franchiseAliases) - sequelRank(a, franchiseAliases));
+    return sequels[0] || null;
+}
+
+async function getAniListSeasonContext(baseAliases, targetSeason, expectedYear) {
+    const season = Math.max(1, Number(targetSeason || 1));
+    const base = await findAniListBase(baseAliases, expectedYear);
+    if (!base) return null;
+
+    let current = base;
+    if (season > 1) {
+        for (let s = 2; s <= season; s++) {
+            try {
+                const data = await aniListRequest(MEDIA_QUERY, { id: current.id });
+                const full = data?.Media;
+                if (!full) return null;
+                const next = pickBestSequel(full, baseAliases);
+                if (!next) return null;
+                current = next;
+            } catch (e) {
+                console.warn(`[AnimeMeta] AniList relation traversal failed at S${s}: ${e.message}`);
+                return null;
+            }
+        }
+    }
+
+    return {
+        id: current.id,
+        aliases: mediaAliases(current),
+        year: current.startDate?.year || current.seasonYear || null,
+        format: current.format || null
+    };
+}
+
+async function enrichAnimeAliases(baseAliases, targetSeason, expectedYear) {
+    const aliases = [...new Set((baseAliases || []).filter(Boolean))];
+    if (Number(targetSeason || 1) <= 1) return { aliases, mapped: null };
+    try {
+        const mapped = await getAniListSeasonContext(aliases, targetSeason, expectedYear);
+        if (mapped?.aliases?.length) {
+            // Mapped season aliases first: search engines should try the exact season title before base title.
+            return { aliases: [...new Set([...mapped.aliases, ...aliases])], mapped };
+        }
+    } catch (e) {
+        console.warn(`[AnimeMeta] Alias enrichment failed: ${e.message}`);
+    }
+    return { aliases, mapped: null };
+}
+
+;
+
+// === End inlined ===
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 const HTML_HEADERS_RESOLVER = {
